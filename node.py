@@ -1,13 +1,41 @@
-"""One node. Start from this file or replace it: any language is fine, only the HTTP API counts."""
 import json
 import os
+import time
+import uuid
+import threading
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
-PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
+NODE_ID = os.environ["NODE_ID"]
+PEERS = os.environ["PEERS"].split(",")
+
+lamport = 0
+messages = []
+seen = set()
+lock = threading.Lock()
+
+
+def send_to_peer(peer, message):
+    url = f"http://{peer}/receive"
+    data = json.dumps(message).encode()
+
+    while True:
+        try:
+            request = urllib.request.Request(
+                url,
+                data=data,
+                headers={"Content-Type": "application/json"},
+                method="POST"
+            )
+            with urllib.request.urlopen(request, timeout=1) as response:
+                if response.status == 200:
+                    return
+        except Exception:
+            time.sleep(0.2)
 
 
 class Handler(BaseHTTPRequestHandler):
+
     def reply(self, status, body):
         data = json.dumps(body).encode()
         self.send_response(status)
@@ -17,18 +45,67 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def body(self):
-        return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
+        length = int(self.headers.get("Content-Length", 0))
+        return json.loads(self.rfile.read(length) or b"{}")
 
     def do_GET(self):
         if self.path == "/health":
             return self.reply(200, {"node": NODE_ID})
-        self.reply(404, {"error": "not implemented"})       # TODO: /log (Part 1), /kv/<key> (Part 4)
+
+        if self.path == "/log":
+            with lock:
+                return self.reply(200, {"messages": list(messages)})
+
+        return self.reply(404, {"error": "not found"})
 
     def do_POST(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /say (Part 1)
+        global lamport
 
-    def do_PUT(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
+        if self.path == "/say":
+            data = self.body()
+
+            with lock:
+                lamport += 1
+                message = {
+                    "id": str(uuid.uuid4()),
+                    "text": data["text"],
+                    "from": NODE_ID,
+                    "lamport": lamport
+                }
+                seen.add(message["id"])
+                messages.append(message)
+
+            for peer in PEERS:
+                threading.Thread(
+                    target=send_to_peer,
+                    args=(peer, message),
+                    daemon=True
+                ).start()
+
+            return self.reply(200, {"ok": True})
+
+        if self.path == "/receive":
+            data = self.body()
+
+            with lock:
+                if data["id"] in seen:
+                    return self.reply(200, {"ok": True})
+
+                lamport = max(lamport, data["lamport"]) + 1
+
+                message = {
+                    "id": data["id"],
+                    "text": data["text"],
+                    "from": data["from"],
+                    "lamport": data["lamport"]
+                }
+
+                seen.add(message["id"])
+                messages.append(message)
+
+            return self.reply(200, {"ok": True})
+
+        return self.reply(404, {"error": "not found"})
 
     def log_message(self, *args):
         pass
