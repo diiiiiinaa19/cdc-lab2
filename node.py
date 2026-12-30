@@ -10,6 +10,13 @@ NODE_ID = os.environ["NODE_ID"]
 PEERS = os.environ["PEERS"].split(",")
 
 lamport = 0
+
+vector_clock = {
+    "node-a": 0,
+    "node-b": 0,
+    "node-c": 0
+}
+
 messages = []
 seen = set()
 lock = threading.Lock()
@@ -27,9 +34,11 @@ def send_to_peer(peer, message):
                 headers={"Content-Type": "application/json"},
                 method="POST"
             )
+
             with urllib.request.urlopen(request, timeout=1) as response:
                 if response.status == 200:
                     return
+
         except Exception:
             time.sleep(0.2)
 
@@ -59,19 +68,23 @@ class Handler(BaseHTTPRequestHandler):
         return self.reply(404, {"error": "not found"})
 
     def do_POST(self):
-        global lamport
+        global lamport, vector_clock
 
         if self.path == "/say":
             data = self.body()
 
             with lock:
                 lamport += 1
+                vector_clock[NODE_ID] += 1
+
                 message = {
                     "id": str(uuid.uuid4()),
                     "text": data["text"],
                     "from": NODE_ID,
-                    "lamport": lamport
+                    "lamport": lamport,
+                    "vc": vector_clock.copy()
                 }
+
                 seen.add(message["id"])
                 messages.append(message)
 
@@ -93,11 +106,22 @@ class Handler(BaseHTTPRequestHandler):
 
                 lamport = max(lamport, data["lamport"]) + 1
 
+                received_vc = data.get("vc", {})
+
+                for node in vector_clock:
+                    vector_clock[node] = max(
+                        vector_clock[node],
+                        received_vc.get(node, 0)
+                    )
+
+                vector_clock[NODE_ID] += 1
+
                 message = {
                     "id": data["id"],
                     "text": data["text"],
                     "from": data["from"],
-                    "lamport": data["lamport"]
+                    "lamport": data["lamport"],
+                    "vc": received_vc
                 }
 
                 seen.add(message["id"])
