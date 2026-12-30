@@ -18,8 +18,58 @@ vector_clock = {
 }
 
 messages = []
-seen = set()
+seen_ids = set()
+pending = []
 lock = threading.Lock()
+
+
+def get_seen_counts():
+    counts = {}
+
+    for message in messages:
+        sender = message["from"]
+        counts[sender] = counts.get(sender, 0) + 1
+
+    return counts
+
+
+def dependencies_are_ready(dependencies):
+    counts = get_seen_counts()
+
+    for node, required in dependencies.items():
+        if counts.get(node, 0) < required:
+            return False
+
+    return True
+
+
+def process_pending():
+    global lamport, vector_clock
+
+    changed = True
+
+    while changed:
+        changed = False
+
+        for message in list(pending):
+            dependencies = message.get("seen", {})
+
+            if dependencies_are_ready(dependencies):
+                lamport = max(lamport, message["lamport"]) + 1
+
+                received_vc = message.get("vc", {})
+
+                for node in vector_clock:
+                    vector_clock[node] = max(
+                        vector_clock[node],
+                        received_vc.get(node, 0)
+                    )
+
+                vector_clock[NODE_ID] += 1
+
+                messages.append(message)
+                pending.remove(message)
+                changed = True
 
 
 def send_to_peer(peer, message):
@@ -82,10 +132,11 @@ class Handler(BaseHTTPRequestHandler):
                     "text": data["text"],
                     "from": NODE_ID,
                     "lamport": lamport,
-                    "vc": vector_clock.copy()
+                    "vc": vector_clock.copy(),
+                    "seen": get_seen_counts()
                 }
 
-                seen.add(message["id"])
+                seen_ids.add(message["id"])
                 messages.append(message)
 
             for peer in PEERS:
@@ -101,31 +152,13 @@ class Handler(BaseHTTPRequestHandler):
             data = self.body()
 
             with lock:
-                if data["id"] in seen:
+                if data["id"] in seen_ids:
                     return self.reply(200, {"ok": True})
 
-                lamport = max(lamport, data["lamport"]) + 1
+                seen_ids.add(data["id"])
+                pending.append(data)
 
-                received_vc = data.get("vc", {})
-
-                for node in vector_clock:
-                    vector_clock[node] = max(
-                        vector_clock[node],
-                        received_vc.get(node, 0)
-                    )
-
-                vector_clock[NODE_ID] += 1
-
-                message = {
-                    "id": data["id"],
-                    "text": data["text"],
-                    "from": data["from"],
-                    "lamport": data["lamport"],
-                    "vc": received_vc
-                }
-
-                seen.add(message["id"])
-                messages.append(message)
+                process_pending()
 
             return self.reply(200, {"ok": True})
 
