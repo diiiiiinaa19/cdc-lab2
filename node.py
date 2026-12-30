@@ -2,6 +2,7 @@ import json
 import os
 import time
 import uuid
+import queue
 import threading
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -9,6 +10,10 @@ from urllib.parse import unquote
 
 NODE_ID = os.environ["NODE_ID"]
 PEERS = os.environ["PEERS"].split(",")
+PEER_NAMES = [peer.split(":")[0] for peer in PEERS]
+PEER_BY_NAME = {
+    peer.split(":")[0]: peer for peer in PEERS
+}
 
 lamport = 0
 
@@ -24,6 +29,15 @@ pending = []
 
 store = {}
 store_counters = {}
+
+# PART 6: SNAPSHOT
+balance = 1000
+snapshots = {}
+
+# One FIFO queue for snapshot transfers and markers per peer.
+outgoing_queues = {
+    peer: queue.Queue() for peer in PEERS
+}
 
 lock = threading.Lock()
 
@@ -177,6 +191,117 @@ def send_to_peer(peer, message):
             time.sleep(0.2)
 
 
+# PART 6: FIFO MESSAGE SENDING
+
+def peer_worker(peer):
+    work_queue = outgoing_queues[peer]
+
+    while True:
+        path, payload = work_queue.get()
+
+        url = f"http://{peer}{path}"
+        data = json.dumps(payload).encode()
+
+        while True:
+            try:
+                request = urllib.request.Request(
+                    url,
+                    data=data,
+                    headers={"Content-Type": "application/json"},
+                    method="POST"
+                )
+
+                with urllib.request.urlopen(request, timeout=1) as response:
+                    if response.status == 200:
+                        break
+
+            except Exception:
+                time.sleep(0.2)
+
+        work_queue.task_done()
+
+
+def enqueue_snapshot_message(peer, path, payload):
+    if peer in outgoing_queues:
+        outgoing_queues[peer].put((path, payload))
+
+
+# PART 6: SNAPSHOT LOGIC
+
+def record_snapshot(snapshot_id):
+    snapshots[snapshot_id] = {
+        "done": False,
+        "balance": balance,
+        "in_flight": {
+            peer_name: [] for peer_name in PEER_NAMES
+        },
+        "recording": set(PEER_NAMES)
+    }
+
+
+def update_snapshot_done(snapshot):
+    snapshot["done"] = len(snapshot["recording"]) == 0
+
+
+def start_snapshot(snapshot_id):
+    with lock:
+        if snapshot_id in snapshots:
+            return
+
+        record_snapshot(snapshot_id)
+
+        for peer in PEERS:
+            enqueue_snapshot_message(
+                peer,
+                "/snapshot-marker",
+                {
+                    "id": snapshot_id,
+                    "from": NODE_ID
+                }
+            )
+
+
+def receive_snapshot_marker(data):
+    snapshot_id = data["id"]
+    sender = data["from"]
+
+    with lock:
+        if snapshot_id not in snapshots:
+            record_snapshot(snapshot_id)
+
+            for peer in PEERS:
+                enqueue_snapshot_message(
+                    peer,
+                    "/snapshot-marker",
+                    {
+                        "id": snapshot_id,
+                        "from": NODE_ID
+                    }
+                )
+
+        snapshot = snapshots[snapshot_id]
+
+        snapshot["recording"].discard(sender)
+
+        update_snapshot_done(snapshot)
+
+
+def receive_transfer(data):
+    global balance
+
+    sender = data["from"]
+    amount = data["amount"]
+
+    with lock:
+        for snapshot in snapshots.values():
+            if sender in snapshot["recording"]:
+                snapshot["in_flight"][sender].append(amount)
+
+        balance += amount
+
+
+# HTTP HANDLER
+
 class Handler(BaseHTTPRequestHandler):
 
     def reply(self, status, body):
@@ -192,6 +317,7 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(length) or b"{}")
 
     def do_GET(self):
+
         if self.path == "/health":
             return self.reply(200, {"node": NODE_ID})
 
@@ -200,6 +326,40 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(
                     200,
                     {"messages": list(messages)}
+                )
+
+        if self.path == "/balance":
+            with lock:
+                return self.reply(
+                    200,
+                    {"balance": balance}
+                )
+
+        if self.path.startswith("/snapshot/"):
+            snapshot_id = unquote(
+                self.path[len("/snapshot/"):]
+            )
+
+            with lock:
+                snapshot = snapshots.get(snapshot_id)
+
+                if snapshot is None:
+                    return self.reply(
+                        404,
+                        {"error": "snapshot not found"}
+                    )
+
+                return self.reply(
+                    200,
+                    {
+                        "done": snapshot["done"],
+                        "balance": snapshot["balance"],
+                        "in_flight": {
+                            peer: list(amounts)
+                            for peer, amounts
+                            in snapshot["in_flight"].items()
+                        }
+                    }
                 )
 
         if self.path.startswith("/kv/"):
@@ -216,7 +376,7 @@ class Handler(BaseHTTPRequestHandler):
         return self.reply(404, {"error": "not found"})
 
     def do_POST(self):
-        global lamport, vector_clock
+        global lamport, vector_clock, balance
 
         if self.path == "/say":
             data = self.body()
@@ -303,6 +463,59 @@ class Handler(BaseHTTPRequestHandler):
 
             return self.reply(200, {"ok": True})
 
+        # PART 6: TRANSFER MONEY
+
+        if self.path == "/transfer":
+            data = self.body()
+
+            target = data["to"]
+            amount = data["amount"]
+
+            if target not in PEER_BY_NAME:
+                return self.reply(400, {"error": "unknown node"})
+
+            if not isinstance(amount, int) or amount <= 0:
+                return self.reply(400, {"error": "invalid amount"})
+
+            with lock:
+                balance -= amount
+
+                enqueue_snapshot_message(
+                    PEER_BY_NAME[target],
+                    "/transfer-receive",
+                    {
+                        "from": NODE_ID,
+                        "amount": amount
+                    }
+                )
+
+            return self.reply(200, {"ok": True})
+
+        if self.path == "/transfer-receive":
+            data = self.body()
+            receive_transfer(data)
+
+            return self.reply(200, {"ok": True})
+
+        # PART 6: START SNAPSHOT
+
+        if self.path == "/snapshot":
+            snapshot_id = str(uuid.uuid4())
+
+            start_snapshot(snapshot_id)
+
+            return self.reply(
+                200,
+                {"id": snapshot_id}
+            )
+
+        if self.path == "/snapshot-marker":
+            data = self.body()
+
+            receive_snapshot_marker(data)
+
+            return self.reply(200, {"ok": True})
+
         return self.reply(404, {"error": "not found"})
 
     def do_PUT(self):
@@ -310,6 +523,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
+
+
+# Start one FIFO worker for every peer.
+
+for peer in PEERS:
+    threading.Thread(
+        target=peer_worker,
+        args=(peer,),
+        daemon=True
+    ).start()
 
 
 ThreadingHTTPServer(
